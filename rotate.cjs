@@ -49,7 +49,40 @@ function mirror(p,rev,prev){
 function write(file,obj){
  const buf=Buffer.from(JSON.stringify(obj)+'\n');fs.writeFileSync(file+'.next',buf);fs.renameSync(file+'.next',file)
 }
+// Public delivery receipt: digests of public draws and encrypted envelopes only.
+// A pre-existing ticket must validate against the saved history, not just the new output.
+function receipt33(prior,output,p,l,previous,updated,run,now){
+ const eq=(a,b)=>JSON.stringify(a)===JSON.stringify(b),fp=a=>hash(JSON.stringify(a));
+ const legal=(xs,n)=>Array.isArray(xs)&&xs.length===n&&new Set(xs).size===n&&xs.every(i=>Number.isInteger(i)&&i>=1&&i<=49);
+ const valid=(t,k)=>t?.desk==='classic'&&t.region===k&&t.methods?.length===(k==='hk'?48:32)&&
+  Date.parse(t.savedAt)<Date.parse(t.date+'T19:00:00+08:00')&&Date.parse(t.savedAt)<=now&&
+  new Set(t.methods.map(m=>m.id)).size===t.methods.length&&t.methods.some(m=>m.id==='final'&&m.numbers.length===6)&&
+  t.methods.every(m=>m.id&&m.version&&legal(m.numbers,({one:1,three:3,six:6,five:6})[m.group]));
+ const regions={};
+ for(const k of ['mo','moOld','hk']){
+  const list=output.rows[k],row=list.at(-1),before=list.at(-2);
+  if(!row||!legal(row.slice(2),7))throw Error('row');
+  const entries=output.entries.filter(e=>e.ticket.region===k&&!e.conflict);
+  const find=es=>es?.find(e=>e.ticket.region===k&&e.ticket.id===row[0]&&!e.conflict);
+  const old=find(prior?.entries),e=find(entries),t=e?.ticket;
+  const future=entries.filter(a=>a.ticket.cut===row[0]&&!a.result);
+  const next=future.length===1?future[0].ticket:null;
+  const lockedNext=!!(valid(next,k)&&next.date>row[1]&&eq(future[0].prior,row));
+  const ok=!!(old&&before&&valid(t,k)&&eq(t,old.ticket)&&t.date===row[1]&&t.cut===before[0]&&
+    eq(e.prior,before)&&eq(e.result?.row,row)&&Date.parse(e.result.at)<=now&&
+    Date.parse(e.result.at)>=Date.parse(t.date+'T21:30:00+08:00')&&
+    eq(t.methods.map(m=>m.numbers.includes(row[8])),e.result.hits));
+  regions[k]={rowHash:fp(row),ok,lockedNext,nextHash:lockedNext?fp([next.id,next.date,next.cut]):null};
+ }
+ const data={v:1,mirror:p.revision,mirrorHash:hash(Buffer.from(p.encrypted,'base64')),ledger:l.revision,ledgerHash:hash(Buffer.from(l.encrypted,'base64')),regions};
+ const same=previous?.mirror===data.mirror&&previous?.mirrorHash===data.mirrorHash;
+ if(same&&Object.keys(data).every(k=>eq(data[k],previous[k])))return null;
+ const at=new Date(now).toISOString();
+ return {...data,at,run,updatedMirror:updated||!!(same&&previous.updatedMirror),
+  mirrorRun:updated?run:(same?previous.mirrorRun:''),mirrorAt:updated?at:(same?previous.mirrorAt:'')};
+}
 async function rotate(root,keyDir,fetcher=fetch){
+ let evidence;
  const dir=n=>path.join(keyDir,n),log={};
  const primary=(async()=>{
    const [doc,rev]=await json(FEED,fetcher);
@@ -86,17 +119,25 @@ async function rotate(root,keyDir,fetcher=fetch){
    if(!prior||JSON.stringify(prior.entries)!==JSON.stringify(output.entries)||JSON.stringify(prior.rows)!==JSON.stringify(output.rows)){
      const revision=(prev?.revision||0)+1,next=encode(key,output.entries,revision);
      if(JSON.stringify(decode(key,next))!==JSON.stringify(output.entries))throw Error('readback');
-     write(dir('history.json'),{encrypted:crypt(stateKey,'state/'+revision,JSON.stringify(output)).toString('base64')});
+     write(dir('history.json'),{...privateState,encrypted:crypt(stateKey,'state/'+revision,JSON.stringify(output)).toString('base64')});
      write(dir('ledger.json'),next);log.ledger='updated';
    }else log.ledger='same';
    if(Object.values(output.regions).some(x=>/error|missing|invalid|conflict/.test(x.status)))throw Error('partial');
+   evidence={prior,output,previous:privateState?.proof33};
  })();
  const result=await Promise.allSettled([primary,classic]);
  if(result[0].status==='rejected')log.mirror='unavailable';
  if(result[1].status==='rejected')log.ledger='unavailable';
+ if(evidence&&log.mirror!=='unavailable'&&/^\d+$/.test(process.env.GITHUB_RUN_ID||'')){
+  try{
+   const proof33=receipt33(evidence.prior,evidence.output,read(dir('mirror.json')),read(dir('ledger.json')),evidence.previous,log.mirror==='updated',process.env.GITHUB_RUN_ID,Date.now());
+   if(proof33)write(dir('history.json'),{...read(dir('history.json')),proof33});
+   log.receipt=proof33?'updated':'same';
+  }catch{log.receipt='unavailable'}
+ }
  return log
 }
-module.exports={crypt,derive,encode,decode,rotate,mirror,hash};
+module.exports={receipt33,crypt,derive,encode,decode,rotate,mirror,hash};
 if(require.main===module){
  const root=Buffer.from(process.env.ARCHIVE_KEY||'','base64');delete process.env.ARCHIVE_KEY;
  if(root.length!==32)process.exit(2);
