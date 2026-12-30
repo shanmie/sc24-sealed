@@ -1,0 +1,97 @@
+name: Read public mirror during the draw window
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '7,27 13 * * *'
+permissions:
+  contents: write
+concurrency:
+  group: sc26-mobile-window
+  cancel-in-progress: false
+jobs:
+  mirror:
+    if: github.repository == 'shanmie/sc24-sealed' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 65
+    steps:
+      - name: Compare published encrypted packets
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+        run: |
+          set -eu
+          cat > "$RUNNER_TEMP/window.cjs" <<'JS'
+          'use strict';
+          const REPO='shanmie/sc24-sealed',BRANCH='main';
+          const SOURCE='https://shengcai49-records.jauntybaton128.chatgpt.site/v1/snapshot';
+          const CONTENTS=`https://api.github.com/repos/${REPO}/contents/mirror.json?ref=${BRANCH}`;
+          const MAX_BYTES=1750000,START=21*60+30,END=22*60+5;
+          function beijingMinutes(now){const p=new Intl.DateTimeFormat('en-CA',{timeZone:'Asia/Shanghai',hour:'2-digit',minute:'2-digit',hour12:false}).formatToParts(now);return Number(p.find(x=>x.type==='hour').value)*60+Number(p.find(x=>x.type==='minute').value)}
+          function sleep(ms){return new Promise(r=>setTimeout(r,ms))}
+          function asBytes(v){if(typeof v!=='string'||!v||v.length%4||!/^[A-Za-z0-9+/]*={0,2}$/.test(v)||/={1,2}[^=]/.test(v))throw Error('invalid_base64');const b=Buffer.from(v,'base64');if(!b.length||b.toString('base64')!==v)throw Error('invalid_base64');return b}
+          function validateEnvelope(v,{allowExtra=false}={}){if(!v||typeof v!=='object'||Array.isArray(v)||!allowExtra&&Object.keys(v).some(k=>!['encrypted','bytes','revision'].includes(k)))throw Error('invalid_envelope');const raw=asBytes(v.encrypted);if(raw.length<33||raw.length>MAX_BYTES||raw.subarray(0,4).toString()!=='SC12')throw Error('invalid_prefix');if(!Number.isSafeInteger(v.bytes)||v.bytes!==raw.length)throw Error('invalid_bytes');if(!Number.isSafeInteger(v.revision)||v.revision<1)throw Error('invalid_revision');return {encrypted:v.encrypted,bytes:raw.length,revision:v.revision}}
+          async function readLimited(r,limit=MAX_BYTES+200000){if(Number(r.headers?.get?.('content-length')||0)>limit)throw Error('oversized');if(!r.body?.getReader){const t=await r.text();if(Buffer.byteLength(t)>limit)throw Error('oversized');return t}const rd=r.body.getReader(),a=[];let n=0;try{for(;;){const x=await rd.read();if(x.done)break;n+=x.value.byteLength;if(n>limit){await rd.cancel().catch(()=>{});throw Error('oversized')}a.push(Buffer.from(x.value))}}finally{rd.releaseLock?.()}return Buffer.concat(a).toString('utf8')}
+          function headers(token){return {'User-Agent':'sc24-draw-mirror-watch',Accept:'application/vnd.github+json',...(token?{Authorization:`Bearer ${token}`}:{})}}
+          async function getJson(url,fetchImpl,token,timeout=12000){const c=new AbortController(),timer=setTimeout(()=>c.abort(),timeout);try{const r=await fetchImpl(url,{method:'GET',headers:headers(token),cache:'no-store',redirect:'error',signal:c.signal});let b;try{b=JSON.parse(await readLimited(r))}catch{throw Error('invalid_json')}return {response:r,body:b}}finally{clearTimeout(timer)}}
+          async function fetchSource(fetchImpl=globalThis.fetch){const {response,body}=await getJson(SOURCE,fetchImpl,null);if(response.status!==200)throw Error(`source_http_${response.status}`);const p=validateEnvelope(body),raw=response.headers.get('x-revision');if(!raw||!/^[0-9]+$/.test(raw)||Number(raw)!==p.revision)throw Error('source_revision_mismatch');return p}
+          function decodeContents(body){if(!body||body.type!=='file'||typeof body.sha!=='string'||typeof body.content!=='string')throw Error('contents_invalid');const raw=asBytes(body.content.replace(/\s/g,''));return {sha:body.sha,packet:validateEnvelope(JSON.parse(raw.toString('utf8')),{allowExtra:true})}}
+          async function readMirror(fetchImpl,token){const {response,body}=await getJson(CONTENTS,fetchImpl,token);if(response.status!==200)throw Error(`contents_http_${response.status}`);return decodeContents(body)}
+          function same(a,b){return a.revision===b.revision&&a.bytes===b.bytes&&a.encrypted===b.encrypted}
+          async function writeMirror(current,next,fetchImpl,token){if(!token)throw Error('GH_TOKEN_required_for_write');const content=Buffer.from(JSON.stringify(next)+'\n').toString('base64'),c=new AbortController(),timer=setTimeout(()=>c.abort(),12000);try{const r=await fetchImpl(`https://api.github.com/repos/${REPO}/contents/mirror.json`,{method:'PUT',headers:{...headers(token),'Content-Type':'application/json'},body:JSON.stringify({message:`Mirror draw revision ${next.revision}`,content,sha:current.sha,branch:BRANCH}),redirect:'error',signal:c.signal});const t=await readLimited(r,200000);if(r.status===409||r.status===422)throw Error('cas_conflict');if(r.status<200||r.status>=300)throw Error(`write_http_${r.status}`);const result=JSON.parse(t),after=await readMirror(fetchImpl,token);if(!same(after.packet,next))throw Error('cas_readback_mismatch');return result}finally{clearTimeout(timer)}}
+          async function checkOnce({fetchImpl=globalThis.fetch,token=process.env.GH_TOKEN}={}){const source=await fetchSource(fetchImpl),current=await readMirror(fetchImpl,token);if(source.revision<current.packet.revision)return {status:'source_older',sourceRevision:source.revision,currentRevision:current.packet.revision};if(source.revision===current.packet.revision&&!same(source,current.packet))throw Error('same_revision_conflict');if(source.revision===current.packet.revision)return {status:'same',revision:source.revision};return {status:'needs_update',source,current}}
+          function inWindow(now){const m=beijingMinutes(now);return m>=START&&m<=END}
+          function safeError(e) {
+           const msg=String(e?.message||'');
+           return /^(?:cas_(?:readback_mismatch|conflict)|(?:source|contents|write)_http_\d{3}|same_revision_conflict|source_revision_mismatch|oversized|invalid_[a-z_]+)$/.test(msg)?msg:'network_or_validation';
+          }
+          async function run({fetchImpl=globalThis.fetch, token=process.env.GH_TOKEN,
+           now=()=>new Date(),sleepImpl=sleep,checkOnly=false,pollMs=60000,maxWaitMs=35*60000,
+           clockMs=()=>Date.now(),maxCycles=36,log=()=>{}}={}) {
+           if(checkOnly) {
+             const x=await checkOnce({fetchImpl,token});
+             return {status:x.status,revision:x.revision??x.source?.revision??x.currentRevision,wrote:false};
+           }
+           const m=beijingMinutes(now());
+           if(m>END||m<START-35)return {status:'outside_window',wrote:false};
+           if(m<START){
+             const deadline=clockMs()+maxWaitMs;
+             while(clockMs()<deadline&&!inWindow(now())&&beijingMinutes(now())<START)
+               await sleepImpl(Math.min(pollMs,Math.max(1,deadline-clockMs())));
+             if(!inWindow(now()))return {status:'window_expired',wrote:false};
+           }
+           let cycles=0,wrote=false,lastError=null,revision=null;
+           while(inWindow(now())&&cycles<maxCycles) {
+             const start=clockMs();cycles++;
+             try {
+               const x=await checkOnce({fetchImpl,token});
+               if(x.status==='needs_update') {
+                 if(!inWindow(now())){lastError='crossed_deadline';break}
+                 await writeMirror(x.current,x.source,fetchImpl,token);
+                 revision=x.source.revision;wrote=true;
+               }else revision=x.revision??x.currentRevision;
+               lastError=null;
+               log({cycle:cycles,status:x.status==='needs_update'?'readback_verified':x.status,revision});
+             } catch(error) {
+               lastError=safeError(error);
+               log({cycle:cycles,status:lastError});
+               if(lastError==='same_revision_conflict')break;
+             }
+             if(!inWindow(now())||cycles>=maxCycles)break;
+             await sleepImpl(Math.max(500,pollMs-(clockMs()-start)));
+           }
+           return {status:lastError?'window_unconfirmed':'window_complete',revision,wrote,cycles,lastError};
+          }
+          module.exports={REPO,SOURCE,CONTENTS,MAX_BYTES,validateEnvelope,fetchSource,decodeContents,checkOnce,inWindow,run};
+          if(require.main===module){
+           const log=x=>console.log(JSON.stringify({at:new Date().toISOString(),...x}));
+           run({checkOnly:process.argv.includes('--check'),log}).then(x=>{
+             log(x);if(x.lastError||x.status==='window_expired')process.exitCode=1;
+           }).catch(e=>{log({status:safeError(e)});process.exitCode=1});
+          }
+          JS
+          if [ "$EVENT" = "schedule" ]; then
+            node "$RUNNER_TEMP/window.cjs"
+          else
+            node "$RUNNER_TEMP/window.cjs" --check
+          fi
